@@ -1,0 +1,269 @@
+<#
+  Offline test suite for package-release.ps1.
+
+  Uses FAKE binaries/legal files in a temp sandbox — never the real release
+  binaries, never creates a real release package, never touches GitHub. Runs the
+  packager as a child process under the SAME PowerShell host that runs this
+  script, so running this under Windows PowerShell 5.1 tests the packager on 5.1.
+
+  CLM-safe: cmdlets only (no .NET static calls / Add-Type), so it runs in
+  ConstrainedLanguage mode as well.
+
+  Usage:
+    powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_package_release.ps1   # 5.1
+    pwsh       -NoProfile -File tests\test_package_release.ps1                            # 7.x
+#>
+$ErrorActionPreference = 'Stop'
+
+$script:Pass = 0
+$script:Fail = 0
+function Check([bool]$cond, [string]$name) {
+  if ($cond) { $script:Pass++; Write-Host "  PASS: $name" }
+  else       { $script:Fail++; Write-Host "  FAIL: $name" }
+}
+
+$ScriptUnderTest = Join-Path (Split-Path -Parent $PSScriptRoot) 'package-release.ps1'
+if (-not (Test-Path -LiteralPath $ScriptUnderTest)) { throw "package-release.ps1 not found at $ScriptUnderTest" }
+
+$HostExe = (Get-Process -Id $PID).Path
+Write-Host "PowerShell $($PSVersionTable.PSVersion) ($($ExecutionContext.SessionState.LanguageMode)) via $HostExe"
+
+function Invoke-Packager([string[]]$pkgArgs) {
+  # Use the call operator with array splatting so each argument (including the
+  # script path, which contains spaces) is passed/quoted correctly. Start-Process
+  # -ArgumentList does NOT quote array elements and breaks on spaces.
+  $full = @('-NoProfile','-ExecutionPolicy','Bypass','-File', $ScriptUnderTest) + $pkgArgs
+  & $HostExe @full | Out-Null
+  return $LASTEXITCODE
+}
+function Invoke-PackagerCapture([string[]]$pkgArgs) {
+  # Same child invocation, but merge stdout+stderr and return the text so a test
+  # can inspect the packager's rollback diagnostics. Relax ErrorActionPreference
+  # locally: with 2>&1 the child's stderr becomes NativeCommandError records that
+  # would otherwise terminate under the script-wide 'Stop'.
+  $full = @('-NoProfile','-ExecutionPolicy','Bypass','-File', $ScriptUnderTest) + $pkgArgs
+  $old = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try   { $out = (& $HostExe @full 2>&1 | Out-String); $code = $LASTEXITCODE }
+  finally { $ErrorActionPreference = $old }
+  return @{ Code = $code; Out = $out }
+}
+function Sha256Hex([string]$path) { return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+
+$Sandbox = Join-Path $env:TEMP ("psrgb-test-" + (Get-Random))
+New-Item -ItemType Directory -Force -Path $Sandbox | Out-Null
+try {
+  $srcExe = Join-Path $Sandbox 'phoenix-srgb.exe'
+  $srcDll = Join-Path $Sandbox 'phoenix-srgb.dll'
+  $lic    = Join-Path $Sandbox 'LICENSE'
+  $notes  = Join-Path $Sandbox 'THIRD-PARTY-NOTICES.md'
+  Set-Content -LiteralPath $srcExe -Value ([byte[]](1..200))          -Encoding Byte
+  Set-Content -LiteralPath $srcDll -Value ([byte[]]((201..255)+(0..144))) -Encoding Byte
+  Set-Content -LiteralPath $lic    -Value 'FAKE LICENSE' -NoNewline
+  Set-Content -LiteralPath $notes  -Value 'FAKE NOTICES' -NoNewline
+  $hExe = Sha256Hex $srcExe
+  $hDll = Sha256Hex $srcDll
+  $ver  = '9.9.9'
+  $folder  = "phoenix-srgb-v$ver"
+  $zipName = "phoenix-srgb-v$ver-win-x64.zip"
+  $bad = ('0' * 64)
+
+  function New-OutDir { $d = Join-Path $Sandbox ("out-" + (Get-Random)); New-Item -ItemType Directory -Force -Path $d | Out-Null; return $d }
+  function Get-ZipRelPaths([string]$zip) {
+    $ex = Join-Path $Sandbox ("x-" + (Get-Random))
+    Expand-Archive -LiteralPath $zip -DestinationPath $ex -Force
+    $rels = @()
+    foreach ($f in (Get-ChildItem -LiteralPath $ex -Recurse -File)) { $rels += $f.FullName.Substring($ex.Length+1).Replace('\','/') }
+    return @{ Dir = $ex; Rels = $rels }
+  }
+
+  # ---- T1 happy path ----
+  Write-Host "`n[T1] happy path"
+  $o1 = New-OutDir
+  $c = Invoke-Packager @('-Version',$ver,'-ExePath',$srcExe,'-DllPath',$srcDll,'-ExeSha256',$hExe,'-DllSha256',$hDll,'-LicensePath',$lic,'-NoticesPath',$notes,'-OutDir',$o1)
+  Check ($c -eq 0) "exit 0"
+  $zip1  = Join-Path $o1 $zipName
+  $sums1 = Join-Path $o1 'SHA256SUMS.txt'
+  Check (Test-Path $zip1)  "zip created"
+  Check (Test-Path $sums1) "SHA256SUMS created"
+  if (Test-Path $zip1) {
+    $z = Get-ZipRelPaths $zip1
+    $expect = @("$folder/phoenix-srgb.exe","$folder/phoenix-srgb.dll","$folder/LICENSE","$folder/THIRD-PARTY-NOTICES.md")
+    $lhs = (($z.Rels | Sort-Object) -join '|')
+    $rhs = (($expect | Sort-Object) -join '|')
+    Check ($lhs -eq $rhs) "zip has exactly the 4 expected entries"
+    Check (-not ($z.Rels | Where-Object { $_ -match '(?i)SHA256SUMS' })) "zip contains no SHA256SUMS entry"
+    Check ((Sha256Hex (Join-Path $z.Dir "$folder/phoenix-srgb.exe")) -eq $hExe) "extracted EXE hash matches"
+    Check ((Sha256Hex (Join-Path $z.Dir "$folder/phoenix-srgb.dll")) -eq $hDll) "extracted DLL hash matches"
+  }
+  if (Test-Path $sums1) {
+    $txt = Get-Content -LiteralPath $sums1 -Raw
+    $b3 = Get-Content -LiteralPath $sums1 -Encoding Byte -TotalCount 3
+    $hasBom = ($b3.Count -ge 3 -and $b3[0] -eq 0xEF -and $b3[1] -eq 0xBB -and $b3[2] -eq 0xBF)
+    Check (-not $hasBom) "SHA256SUMS is BOM-free"
+    $allBytes = Get-Content -LiteralPath $sums1 -Encoding Byte
+    Check (-not ($allBytes -contains 0x0D)) "SHA256SUMS uses LF (no CR)"
+    Check ($txt -match [regex]::Escape("  $zipName")) "SHA256SUMS lists the zip"
+    Check ($txt -match [regex]::Escape("  $folder/phoenix-srgb.exe")) "SHA256SUMS lists exe at in-zip path"
+    Check ($txt -match [regex]::Escape("  $folder/phoenix-srgb.dll")) "SHA256SUMS lists dll at in-zip path"
+    Check (-not ($txt -match '(?im)SHA256SUMS\.txt')) "SHA256SUMS does not reference itself"
+    $zipLineHash = ((Select-String -Path $sums1 -Pattern ([regex]::Escape($zipName))).Line -split ' ')[0]
+    Check ($zipLineHash -eq (Sha256Hex $zip1)) "zip hash in SHA256SUMS matches actual zip"
+  }
+
+  # ---- T2 exe hash mismatch ----
+  Write-Host "`n[T2] exe hash mismatch -> fail, no output"
+  $o2 = New-OutDir
+  $c = Invoke-Packager @('-Version',$ver,'-ExePath',$srcExe,'-DllPath',$srcDll,'-ExeSha256',$bad,'-DllSha256',$hDll,'-LicensePath',$lic,'-NoticesPath',$notes,'-OutDir',$o2)
+  Check ($c -ne 0) "non-zero exit"
+  Check (-not (Test-Path (Join-Path $o2 $zipName))) "no zip produced"
+  Check (-not (Test-Path (Join-Path $o2 'SHA256SUMS.txt'))) "no checksum produced"
+
+  # ---- T3 dll hash mismatch ----
+  Write-Host "`n[T3] dll hash mismatch -> fail"
+  $o3 = New-OutDir
+  $c = Invoke-Packager @('-Version',$ver,'-ExePath',$srcExe,'-DllPath',$srcDll,'-ExeSha256',$hExe,'-DllSha256',$bad,'-OutDir',$o3,'-LicensePath',$lic,'-NoticesPath',$notes)
+  Check ($c -ne 0) "non-zero exit"
+  Check (-not (Test-Path (Join-Path $o3 $zipName))) "no zip produced"
+
+  # ---- T4 missing input ----
+  Write-Host "`n[T4] missing exe input -> fail"
+  $o4 = New-OutDir
+  $c = Invoke-Packager @('-Version',$ver,'-ExePath',(Join-Path $Sandbox 'nope.exe'),'-DllPath',$srcDll,'-ExeSha256',$hExe,'-DllSha256',$hDll,'-OutDir',$o4,'-LicensePath',$lic,'-NoticesPath',$notes)
+  Check ($c -ne 0) "non-zero exit"
+
+  # ---- T5 malformed hash + bad version ----
+  Write-Host "`n[T5] malformed hash / bad version -> fail"
+  $o5 = New-OutDir
+  $c = Invoke-Packager @('-Version',$ver,'-ExePath',$srcExe,'-DllPath',$srcDll,'-ExeSha256','xyz','-DllSha256',$hDll,'-OutDir',$o5,'-LicensePath',$lic,'-NoticesPath',$notes)
+  Check ($c -ne 0) "non-zero exit (bad hash)"
+  $c = Invoke-Packager @('-Version','not.a.version','-ExePath',$srcExe,'-DllPath',$srcDll,'-ExeSha256',$hExe,'-DllSha256',$hDll,'-OutDir',$o5,'-LicensePath',$lic,'-NoticesPath',$notes)
+  Check ($c -ne 0) "non-zero exit (bad version)"
+
+  # ---- T6 output exists, no -Force ----
+  Write-Host "`n[T6] output exists, no -Force -> refuse, leave existing untouched"
+  $o6 = New-OutDir
+  $c = Invoke-Packager @('-Version',$ver,'-ExePath',$srcExe,'-DllPath',$srcDll,'-ExeSha256',$hExe,'-DllSha256',$hDll,'-OutDir',$o6,'-LicensePath',$lic,'-NoticesPath',$notes)
+  Check ($c -eq 0) "first run ok"
+  $zip6 = Join-Path $o6 $zipName
+  $firstHash = Sha256Hex $zip6
+  $c = Invoke-Packager @('-Version',$ver,'-ExePath',$srcExe,'-DllPath',$srcDll,'-ExeSha256',$hExe,'-DllSha256',$hDll,'-OutDir',$o6,'-LicensePath',$lic,'-NoticesPath',$notes)
+  Check ($c -ne 0) "second run refused (no -Force)"
+  Check ((Sha256Hex $zip6) -eq $firstHash) "existing zip left untouched"
+
+  # ---- T7 -Force replaces ----
+  Write-Host "`n[T7] -Force replaces existing outputs"
+  $c = Invoke-Packager @('-Version',$ver,'-ExePath',$srcExe,'-DllPath',$srcDll,'-ExeSha256',$hExe,'-DllSha256',$hDll,'-OutDir',$o6,'-LicensePath',$lic,'-NoticesPath',$notes,'-Force')
+  Check ($c -eq 0) "forced run ok"
+  Check (Test-Path $zip6) "zip still present after -Force"
+  Check (@(Get-ChildItem -LiteralPath $o6 -Filter '*.bak-*').Count -eq 0) "no .bak residue after success"
+
+  # ---- T8 failure-safety: existing valid outputs preserved when new run fails ----
+  Write-Host "`n[T8] -Force + bad hash -> fail, previous valid outputs preserved"
+  $preHash = Sha256Hex $zip6
+  $c = Invoke-Packager @('-Version',$ver,'-ExePath',$srcExe,'-DllPath',$srcDll,'-ExeSha256',$bad,'-DllSha256',$hDll,'-OutDir',$o6,'-LicensePath',$lic,'-NoticesPath',$notes,'-Force')
+  Check ($c -ne 0) "failed run exits non-zero"
+  Check ((Test-Path $zip6) -and ((Sha256Hex $zip6) -eq $preHash)) "previous zip preserved intact"
+  Check (Test-Path (Join-Path $o6 'SHA256SUMS.txt')) "previous checksum preserved"
+
+  # ---- T9 no temp residue in OutDir ----
+  Write-Host "`n[T9] no temp/bak residue in OutDir"
+  Check (@(Get-ChildItem -LiteralPath $o6 -Filter '_pkgtmp-*').Count -eq 0) "no _pkgtmp-* residue"
+  Check (@(Get-ChildItem -LiteralPath $o6 -Filter '*.bak-*').Count -eq 0) "no .bak-* residue"
+
+  # ---- T10 deterministic rollback: failure injected at each promotion step ----
+  # Uses the explicit -InternalTestFailAt seam (not an env var, not locked files
+  # / FS accidents). Each case runs with -Force against an OutDir that already
+  # holds VALID outputs, and must leave those outputs byte-for-byte intact with
+  # no residue.
+  Write-Host "`n[T10] injected promotion failures preserve/restore previous outputs"
+  $base = @('-Version',$ver,'-ExePath',$srcExe,'-DllPath',$srcDll,'-ExeSha256',$hExe,'-DllSha256',$hDll,'-LicensePath',$lic,'-NoticesPath',$notes)
+
+  $oInj = New-OutDir
+  $c = Invoke-Packager ($base + @('-OutDir',$oInj))
+  Check ($c -eq 0) "[setup] clean run produced valid outputs"
+  $zipInj  = Join-Path $oInj $zipName
+  $sumsInj = Join-Path $oInj 'SHA256SUMS.txt'
+  $preZipHash  = Sha256Hex $zipInj
+  $preSumsText = Get-Content -LiteralPath $sumsInj -Raw
+
+  function Test-Injection([string]$point) {
+    $rc = Invoke-Packager ($base + @('-OutDir',$oInj,'-Force','-InternalTestFailAt',$point))
+    Check ($rc -eq 8) "[$point] exits 8 (promotion failed)"
+    Check ((Test-Path $zipInj) -and ((Sha256Hex $zipInj) -eq $preZipHash)) "[$point] previous zip intact"
+    Check ((Test-Path $sumsInj) -and ((Get-Content -LiteralPath $sumsInj -Raw) -eq $preSumsText)) "[$point] previous checksum intact"
+    Check (@(Get-ChildItem -LiteralPath $oInj -Filter '*.bak-*').Count -eq 0) "[$point] no .bak residue"
+    Check (@(Get-ChildItem -LiteralPath $oInj -Filter '_pkgtmp-*').Count -eq 0) "[$point] no temp residue"
+  }
+  Test-Injection 'backup_zip'    # fails before any backup move
+  Test-Injection 'backup_sums'   # fails after zip backed up, before sums backup
+  Test-Injection 'promote_zip'   # fails after both backups, before placing new zip
+  Test-Injection 'promote_sums'  # fails after new zip placed, before new sums
+
+  # ---- T11 injected failure with NO prior output -> no half-set left behind ----
+  # promote_sums fails after the new ZIP is placed but before the checksum; since
+  # there was nothing to restore, the orphaned new ZIP must be removed so no
+  # unverified half-set of outputs is presented as valid.
+  Write-Host "`n[T11] injected promote_sums with empty OutDir leaves no orphaned output"
+  $oOrph = New-OutDir
+  $c = Invoke-Packager ($base + @('-OutDir',$oOrph,'-InternalTestFailAt','promote_sums'))
+  Check ($c -eq 8) "exits 8 (promotion failed)"
+  Check (-not (Test-Path (Join-Path $oOrph $zipName)))        "orphaned new zip removed"
+  Check (-not (Test-Path (Join-Path $oOrph 'SHA256SUMS.txt'))) "no checksum left behind"
+  Check (@(Get-ChildItem -LiteralPath $oOrph -Filter '*.bak-*').Count -eq 0)   "no .bak residue"
+  Check (@(Get-ChildItem -LiteralPath $oOrph -Filter '_pkgtmp-*').Count -eq 0) "no temp residue"
+
+  # ---- T12/T13 deterministic RESTORE failure -> ROLLBACK INCOMPLETE ----------
+  # 'restore_zip'/'restore_sums' force a controlled promotion failure (both
+  # backups taken) and then make the named artifact's restore fail. Verifies:
+  # exit 8; ROLLBACK INCOMPLETE naming the artifact; the recoverable .bak- path
+  # reported; the backup still present (not deleted); the OTHER artifact restored
+  # byte-for-byte; and NO false "previous outputs were restored" claim.
+  function Test-RestoreFailure([string]$point, [string]$failTok, [bool]$zipIsFailed) {
+    Write-Host "`n[restore] $point"
+    $o = New-OutDir
+    $rc0 = Invoke-Packager ($base + @('-OutDir',$o))
+    Check ($rc0 -eq 0) "[$point] setup clean run"
+    $zp = Join-Path $o $zipName
+    $sp = Join-Path $o 'SHA256SUMS.txt'
+    $preZ = Sha256Hex $zp
+    $preS = Get-Content -LiteralPath $sp -Raw
+
+    $res = Invoke-PackagerCapture ($base + @('-OutDir',$o,'-Force','-InternalTestFailAt',$point))
+    # Strip ALL whitespace so console line-wrapping cannot split tokens/paths
+    # (sandbox paths contain no spaces, so a path rejoins exactly).
+    $nows = ($res.Out -replace '\s','')
+
+    Check ($res.Code -eq 8) "[$point] exit code 8"
+    Check ($nows -match 'ROLLBACKINCOMPLETE') "[$point] output reports ROLLBACK INCOMPLETE"
+    Check ($nows -match 'RESTOREFAILED')       "[$point] output reports RESTORE FAILED"
+    Check ($nows -match ($failTok + ':RESTOREFAILED')) "[$point] identifies the affected artifact ($failTok)"
+    Check (-not ($nows -match 'Previousoutputswererestored')) "[$point] does NOT claim all outputs restored"
+
+    $baks = @(Get-ChildItem -LiteralPath $o -Filter '*.bak-*')
+    Check ($baks.Count -eq 1) "[$point] exactly one recoverable backup remains on disk"
+    if ($baks.Count -eq 1) {
+      $bakNoWs = ($baks[0].FullName -replace '\s','')
+      Check ($nows.Contains($bakNoWs)) "[$point] exact recoverable .bak- path is reported"
+    }
+    if ($zipIsFailed) {
+      Check (-not (Test-Path $zp)) "[$point] failed artifact (ZIP) final slot is empty"
+      Check (($baks.Count -eq 1) -and ((Sha256Hex $baks[0].FullName) -eq $preZ)) "[$point] backup is the intact previous ZIP"
+      Check ((Test-Path $sp) -and ((Get-Content -LiteralPath $sp -Raw) -eq $preS)) "[$point] other artifact (SHA256SUMS) restored byte-for-byte"
+    } else {
+      Check (-not (Test-Path $sp)) "[$point] failed artifact (SHA256SUMS) final slot is empty"
+      Check (($baks.Count -eq 1) -and ((Get-Content -LiteralPath $baks[0].FullName -Raw) -eq $preS)) "[$point] backup is the intact previous checksum"
+      Check ((Test-Path $zp) -and ((Sha256Hex $zp) -eq $preZ)) "[$point] other artifact (ZIP) restored byte-for-byte"
+    }
+    Check (@(Get-ChildItem -LiteralPath $o -Filter '_pkgtmp-*').Count -eq 0) "[$point] no temp residue"
+  }
+  Test-RestoreFailure 'restore_zip'  'ZIP'            $true
+  Test-RestoreFailure 'restore_sums' 'SHA256SUMS.txt' $false
+}
+finally {
+  if (Test-Path -LiteralPath $Sandbox) { Remove-Item -LiteralPath $Sandbox -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Write-Host "`n==================================="
+Write-Host "package-release tests: PASS=$script:Pass FAIL=$script:Fail"
+if ($script:Fail -gt 0) { exit 1 } else { Write-Host "All package-release tests passed."; exit 0 }
