@@ -67,8 +67,13 @@ Then, at runtime:
 
 The DLL maintains a per-vtable record of the original `CreateTexture3D` (so
 multiple devices, driver fallbacks, and device re-creation are each handled
-correctly), and forwards the caller's original data on any error — no exception
-ever crosses the COM boundary.
+correctly), and forwards the caller's original data on any error. The hooked
+Direct3D entry points are written so that no C++ exception crosses the
+Direct3D/COM boundary: the substitution-preparation step is wrapped in a handler,
+the diagnostic logger allocates nothing and cannot throw, the lock around the
+per-vtable record is released on every path (including an allocation failure),
+and those entry points are declared `noexcept`. If any internal step fails, the
+call falls back to Discord's original behavior.
 
 ## What it deliberately does not touch
 

@@ -35,15 +35,22 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
 
         // Patch ONLY Discord.exe's imported d3d11.dll!D3D11CreateDevice. No file I/O
         // here (log file is deferred to first device creation, outside the lock).
+        bool restoreOk = true;
         bool patched = srgb::PatchIatFunction(
             GetModuleHandleW(nullptr), "d3d11.dll", "D3D11CreateDevice",
-            srgb::GetCreateDeviceHookPtr(), srgb::GetCreateDeviceOrigSlot());
+            srgb::GetCreateDeviceHookPtr(), srgb::GetCreateDeviceOrigSlot(), &restoreOk);
         // Capture the error immediately (best-effort: meaningful when the failure was
         // a VirtualProtect denial; may be stale when the target import is simply not
         // present in this build). Publish the result over the loader-safe shared
         // section so the launcher can tell "patch installed" from "patch failed" even
-        // though no hooked callback will run when the patch itself fails.
-        DWORD gle = patched ? 0u : GetLastError();
+        // though no hooked callback will run when the patch itself fails. When the
+        // patch installed but restoring the thunk page protection failed, that is NOT
+        // a failure (the hook is live) -- it is recorded advisorily via lastError, as
+        // DllMain cannot write to the log file.
+        DWORD gle;
+        if (!patched)        gle = GetLastError();
+        else if (!restoreOk) gle = srgb::kRestoreProtectFailed;
+        else                 gle = 0u;
         srgb::PublishInitStatus(patched ? srgb::kInitIatPatched : srgb::kInitIatFailed, gle);
     }
     return TRUE;

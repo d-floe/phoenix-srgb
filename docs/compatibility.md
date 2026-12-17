@@ -35,10 +35,16 @@ The bypass depends on several concrete facts about Discord's current renderer:
    format, or creation path would stop it from matching.
 3. The renderer uses Direct3D 11 and SDR composition.
 
-Any Discord update can change these. The design **fails safe**: if the hook
-cannot be installed or the LUT no longer matches, the bypass simply does nothing
-(and the launcher reports a non-zero exit code / the `ACTIVE` log line is
-absent) — it does not crash or corrupt Discord.
+Any Discord update can change these. The design is **intended to fail safe**: if
+the hook cannot be installed or the LUT no longer matches, the bypass is meant to
+do nothing (and the launcher reports a non-zero exit code / the `ACTIVE` log line
+is absent) rather than crash or corrupt Discord. This safety property is a design
+goal, verified against the one tested build (see
+[docs/validation.md](validation.md)); it is not a guarantee for untested builds,
+hardware, or failure conditions. The hook forwards every non-matching texture and
+every error path to Discord's original Direct3D calls unchanged, and its hooked
+entry points are written not to let exceptions escape across the Direct3D/COM
+boundary.
 
 ## After a Discord update
 

@@ -33,7 +33,9 @@
 
 namespace srgb {
 
-using LogFn = void (*)(const std::string&);
+// Log sink takes a C string (no std::string construction in the log path, so no
+// allocation and nothing to throw across a hook boundary).
+using LogFn = void (*)(const char*) noexcept;
 
 // ID3D11Device vtable slot for CreateTexture3D. vtable_check.c static-asserts this
 // by offsetof against the SDK's ID3D11DeviceVtbl, so a wrong index fails the build.
@@ -65,26 +67,55 @@ inline volatile LONG g_loggedActiveFail = 0;
 inline volatile LONG g_loggedMismatch = 0;
 inline volatile LONG g_loggedSlotFail = 0;
 inline volatile LONG g_loggedInitFail = 0;
+inline volatile LONG g_loggedRestoreFail = 0;
 
-inline void Log(const std::string& msg) { if (g_log) g_log(msg); }
+inline void Log(const char* msg) noexcept { if (g_log && msg) g_log(msg); }
 
-inline PFN_CreateTexture3D GetDevOrig(ID3D11Device* self) {
+// RAII guards for g_lock so the lock is ALWAYS released, including when an
+// operation inside the critical section throws (e.g. a map-node allocation).
+struct SrwExclusive {
+    SRWLOCK* lk;
+    explicit SrwExclusive(SRWLOCK& l) noexcept : lk(&l) { AcquireSRWLockExclusive(lk); }
+    ~SrwExclusive() { ReleaseSRWLockExclusive(lk); }
+    SrwExclusive(const SrwExclusive&) = delete;
+    SrwExclusive& operator=(const SrwExclusive&) = delete;
+};
+struct SrwShared {
+    SRWLOCK* lk;
+    explicit SrwShared(SRWLOCK& l) noexcept : lk(&l) { AcquireSRWLockShared(lk); }
+    ~SrwShared() { ReleaseSRWLockShared(lk); }
+    SrwShared(const SrwShared&) = delete;
+    SrwShared& operator=(const SrwShared&) = delete;
+};
+
+inline PFN_CreateTexture3D GetDevOrig(ID3D11Device* self) noexcept {
     void** vtbl = *reinterpret_cast<void***>(self);
-    AcquireSRWLockShared(&g_lock);
+    SrwShared guard(g_lock);  // released even if find() were to throw (it does not)
     auto it = g_devOrigs.find(vtbl);
-    PFN_CreateTexture3D out = (it != g_devOrigs.end()) ? it->second : nullptr;
-    ReleaseSRWLockShared(&g_lock);
-    return out;
+    return (it != g_devOrigs.end()) ? it->second : nullptr;
 }
 
-inline bool PatchSlot(void** vtable, size_t idx, void* hookFn, void*& prevOut) {
+// Returns true iff the slot was overwritten (the patch is installed). Patch
+// success and page-protection restore are reported separately: the slot lives in
+// read-only vtable memory, so we make it writable, write, then restore. A restore
+// failure does NOT fail the patch (the detour is already live and must not be
+// rolled back) and is logged one-shot rather than silently ignored.
+inline bool PatchSlot(void** vtable, size_t idx, void* hookFn, void*& prevOut) noexcept {
     prevOut = vtable[idx];
     if (prevOut == hookFn) return true;
     DWORD oldProt = 0;
     if (!VirtualProtect(&vtable[idx], sizeof(void*), PAGE_READWRITE, &oldProt)) return false;
     vtable[idx] = hookFn;
     DWORD tmp = 0;
-    VirtualProtect(&vtable[idx], sizeof(void*), oldProt, &tmp);
+    BOOL restored = VirtualProtect(&vtable[idx], sizeof(void*), oldProt, &tmp);
+    if (!restored && InterlockedCompareExchange(&g_loggedRestoreFail, 1, 0) == 0) {
+        char buf[160] = {};
+        snprintf(buf, sizeof(buf),
+                 "phoenix-srgb: vtable slot protection restore failed (gle=%lu); "
+                 "slot patched and active, page left writable",
+                 static_cast<unsigned long>(GetLastError()));
+        Log(buf);
+    }
     return true;
 }
 
@@ -103,10 +134,14 @@ inline void RestoreSlotIfOurs(void** vtable, size_t idx, void* ourHook, void* ge
 // process-lifetime identity buffer when enabled AND the exact display-color
 // descriptor matches, leaving pDesc and every other argument untouched, then calls
 // the genuine CreateTexture3D and forwards its HRESULT/*ppTexture3D verbatim.
-// Accounting is post-hoc and read-only. No exception crosses this COM boundary.
+// Accounting is post-hoc and read-only. Declared noexcept: the substitution-prep
+// block is wrapped in try/catch, and every other operation on this path is
+// non-throwing (GetDevOrig, the atomics/Interlocked, snprintf into a fixed buffer,
+// the noexcept Log, and the genuine CreateTexture3D called over a C ABI), so no
+// C++ exception can cross this COM boundary.
 inline HRESULT STDMETHODCALLTYPE Hooked_CreateTexture3D(
     ID3D11Device* self, const D3D11_TEXTURE3D_DESC* pDesc,
-    const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Texture3D** ppTexture3D) {
+    const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Texture3D** ppTexture3D) noexcept {
     PFN_CreateTexture3D orig = GetDevOrig(self);
     if (!orig) return E_FAIL;  // unreachable: record is published before this slot is patched
 
@@ -170,33 +205,49 @@ inline HRESULT STDMETHODCALLTYPE Hooked_CreateTexture3D(
 // Patch ONLY slot 6 of the device vtable. Publishes the genuine original into
 // g_devOrigs BEFORE patching, under the exclusive lock; the record is never
 // removed, so any detour that becomes reachable always resolves its original.
-inline void HookDeviceVtable(ID3D11Device* dev) {
+// noexcept: the SrwExclusive guard releases g_lock on every path (including an
+// exception), and the only throwing operation (the g_devOrigs node allocation)
+// is contained. On allocation failure no record is published and the slot is NOT
+// patched, so Discord's original CreateTexture3D stays in place (safe passthrough)
+// -- consistent with the existing "feature simply stays inactive" failure mode.
+inline void HookDeviceVtable(ID3D11Device* dev) noexcept {
     if (!dev) return;
     void** vtbl = *reinterpret_cast<void***>(dev);
-    AcquireSRWLockExclusive(&g_lock);
-    if (g_devOrigs.find(vtbl) == g_devOrigs.end()) {
-        void* o6 = vtbl[kIdxDevCreateTexture3D];
-        // Guard against re-reading our own detour as the "original" (idempotent re-entry).
-        if (o6 != reinterpret_cast<void*>(&Hooked_CreateTexture3D)) {
-            g_devOrigs[vtbl] = reinterpret_cast<PFN_CreateTexture3D>(o6);  // publish BEFORE patch
-            void* prev = nullptr;
-            if (PatchSlot(vtbl, kIdxDevCreateTexture3D, reinterpret_cast<void*>(&Hooked_CreateTexture3D), prev)) {
-                Log("Hooked ID3D11Device CreateTexture3D (slot 6)");
-            } else {
-                // Record retained on purpose; feature simply stays inactive for this vtable.
-                if (InterlockedCompareExchange(&g_loggedSlotFail, 1, 0) == 0) {
-                    Log("phoenix-srgb: CreateTexture3D slot patch failed; feature inactive");
+    SrwExclusive guard(g_lock);
+    try {
+        if (g_devOrigs.find(vtbl) == g_devOrigs.end()) {
+            void* o6 = vtbl[kIdxDevCreateTexture3D];
+            // Guard against re-reading our own detour as the "original" (idempotent re-entry).
+            if (o6 != reinterpret_cast<void*>(&Hooked_CreateTexture3D)) {
+                g_devOrigs[vtbl] = reinterpret_cast<PFN_CreateTexture3D>(o6);  // publish BEFORE patch
+                void* prev = nullptr;
+                if (PatchSlot(vtbl, kIdxDevCreateTexture3D, reinterpret_cast<void*>(&Hooked_CreateTexture3D), prev)) {
+                    Log("Hooked ID3D11Device CreateTexture3D (slot 6)");
+                } else {
+                    // Record retained on purpose; feature simply stays inactive for this vtable.
+                    if (InterlockedCompareExchange(&g_loggedSlotFail, 1, 0) == 0) {
+                        Log("phoenix-srgb: CreateTexture3D slot patch failed; feature inactive");
+                    }
                 }
             }
         }
+    } catch (...) {
+        // Node allocation failed: g_devOrigs has no entry for this vtable and the
+        // slot was not patched. The device keeps its genuine CreateTexture3D, so
+        // the bypass is simply inactive for it -- no exception leaves this noexcept
+        // function and the guard releases the lock during unwind.
+        if (InterlockedCompareExchange(&g_loggedSlotFail, 1, 0) == 0) {
+            Log("phoenix-srgb: device-hook bookkeeping failed (allocation); feature inactive for this device");
+        }
     }
-    ReleaseSRWLockExclusive(&g_lock);
 }
 
+// noexcept: forwards over a C ABI, then calls the noexcept HookDeviceVtable and
+// Log; no operation here throws, so no exception crosses this WINAPI boundary.
 inline HRESULT WINAPI Hooked_D3D11CreateDevice(
     IDXGIAdapter* pAdapter, D3D_DRIVER_TYPE driverType, HMODULE software, UINT flags,
     const D3D_FEATURE_LEVEL* pFeatureLevels, UINT featureLevels, UINT sdkVersion,
-    ID3D11Device** ppDevice, D3D_FEATURE_LEVEL* pFeatureLevel, ID3D11DeviceContext** ppImmediateContext) {
+    ID3D11Device** ppDevice, D3D_FEATURE_LEVEL* pFeatureLevel, ID3D11DeviceContext** ppImmediateContext) noexcept {
     if (!g_origD3D11CreateDevice) return E_FAIL;
     HRESULT hr = g_origD3D11CreateDevice(
         pAdapter, driverType, software, flags, pFeatureLevels, featureLevels,

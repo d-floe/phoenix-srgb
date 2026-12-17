@@ -38,6 +38,15 @@ inline constexpr LONG kInitUnknown = 0;     // section created, DLL has not writ
 inline constexpr LONG kInitIatPatched = 1;  // PatchIatFunction succeeded
 inline constexpr LONG kInitIatFailed = 2;   // PatchIatFunction returned false
 
+// Sentinel stored in SrgbInitStatus::lastError when status == kInitIatPatched to
+// record that the IAT patch installed correctly BUT restoring the thunk page's
+// previous protection failed. This is advisory only: the patch is live and the
+// hook is active (the state is NOT a failure), so InterpretInitStatus still maps
+// it to Installed; it distinguishes "patch installed" from "protection restored"
+// without changing the launcher's go/no-go decision. DllMain cannot write to the
+// log file (loader-lock), so this channel is how that restore outcome is reported.
+inline constexpr uint32_t kRestoreProtectFailed = 0xFFFFFFFFu;
+
 // Fixed POD mapped into the shared section. Single writer (DLL), single reader
 // (launcher). `ready` is written last (release) so a reader that observes ready==1
 // sees a fully-populated payload.

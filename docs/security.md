@@ -44,6 +44,27 @@ is expected for any injector.
 - **Only the process it launches.** It does not enumerate or inject into other
   processes, and it does not touch an already-running Discord.
 
+## Trust model and assumptions
+
+Phoenix sRGB trusts the directory it runs from and the Discord install it
+resolves. Specifically:
+
+- It loads `phoenix-srgb.dll` from **its own directory** and launches the
+  `Discord.exe` it discovers under `%LOCALAPPDATA%\Discord`. It does **not**
+  cryptographically verify either binary at runtime.
+- Consequently, anyone who can already **write to the launcher's directory or to
+  your Discord install** (i.e. a process running as your user, or with
+  administrator rights) could substitute a different DLL or executable. This is a
+  **local, same-user file-substitution** consideration, not a remote or
+  privilege-boundary one: an attacker with that write access could equally replace
+  the launcher itself, so a runtime hash check would add maintenance and failure
+  modes without closing the gap.
+- By design the tool **supports changing Discord builds** (every Discord update
+  changes the executable), so it deliberately does **not** pin or allowlist a
+  Discord hash. Published release binaries are instead verifiable out-of-band via
+  the SHA-256 values in the release notes / `SHA256SUMS.txt`; build from source if
+  you would rather not trust a prebuilt binary.
+
 ## Residual considerations
 
 - Injecting into Discord may be against Discord's Terms of Service. You are

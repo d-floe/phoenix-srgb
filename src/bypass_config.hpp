@@ -27,11 +27,19 @@ inline bool ParseEnableFlag(const std::wstring& raw) {
     return s == L"1" || s == L"true" || s == L"on" || s == L"yes" || s == L"enabled";
 }
 
-inline bool IsBypassEnabledFromEnv() {
+// noexcept: called from DllMain (DLL_PROCESS_ATTACH). ParseEnableFlag builds a
+// small std::wstring, which could in principle throw std::bad_alloc; a throw out
+// of DllMain would terminate the process, so it is contained here and treated as
+// "disabled" (the safe default). The buffer is fixed-size (no I/O, no large alloc).
+inline bool IsBypassEnabledFromEnv() noexcept {
     wchar_t buf[64] = {};
     DWORD n = GetEnvironmentVariableW(kEnableEnvVar, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
     if (n == 0 || n >= (sizeof(buf) / sizeof(buf[0]))) return false;  // unset or implausibly long
-    return ParseEnableFlag(std::wstring(buf, n));
+    try {
+        return ParseEnableFlag(std::wstring(buf, n));
+    } catch (...) {
+        return false;  // allocation failure -> default to disabled
+    }
 }
 
 }  // namespace srgb

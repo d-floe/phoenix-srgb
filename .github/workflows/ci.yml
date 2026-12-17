@@ -71,6 +71,22 @@ jobs:
             throw
           }
 
+      # Packaging test suite. Independent of the C++ build (it uses fake binaries
+      # in a temp sandbox), so it runs with `if: always()` and is never gated on the
+      # build. Invoked under `shell: powershell`, which is Windows PowerShell 5.1 on
+      # the runner (as opposed to `shell: pwsh` = PowerShell 7), because
+      # package-release.ps1 targets 5.1. NOTE: GitHub-hosted runners run 5.1 in
+      # FullLanguage; the project's separate local validation additionally exercised
+      # ConstrainedLanguage (which CI does not enforce). The script exits non-zero if
+      # any of its assertions fail, which fails this step.
+      - name: Run packaging tests (Windows PowerShell 5.1, FullLanguage)
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "Host: PowerShell $($PSVersionTable.PSVersion) ($($ExecutionContext.SessionState.LanguageMode))"
+          .\tests\test_package_release.ps1
+
       - name: Verify expected binaries exist
         shell: pwsh
         run: |
