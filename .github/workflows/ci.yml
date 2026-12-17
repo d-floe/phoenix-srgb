@@ -1,0 +1,148 @@
+name: CI
+
+# Build Phoenix sRGB and run its four offline test suites on a GitHub-hosted
+# Windows runner. Build + test only: no Discord launch, no injection, no release,
+# no publishing. build.ps1 is run unmodified.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read            # minimal; no write, no packages, no release
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    runs-on: windows-2022
+    steps:
+      # Only the 25 tracked public files are fetched. private/, build/ and dist/
+      # are gitignored and absent from the repository, so they cannot be checked
+      # out. Credentials are not persisted.
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      # Record the actual MSVC + Windows SDK the runner provides (build.ps1 uses
+      # vswhere -latest; we resolve the same way and log it). Informational only.
+      - name: Record toolchain versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found" }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "VS with C++ x64 toolset not found" }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found" }
+          # Import the vcvars environment into this session so cl is on PATH.
+          cmd /c "`"$vcvars`" && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:\$($matches[1])" -Value $matches[2] }
+          }
+          "Runner image: $env:ImageOS  ($env:ImageVersion)"              | Tee-Object toolchain-versions.txt
+          "VS installation: $vsPath"                                     | Tee-Object toolchain-versions.txt -Append
+          "Windows SDK (vcvars-selected): $env:WindowsSDKVersion"        | Tee-Object toolchain-versions.txt -Append
+          # cl prints its banner (with the compiler version) to stderr and exits
+          # non-zero when given no input files; "& exit 0" keeps that expected
+          # non-zero from failing the step under PSNativeCommandUseErrorActionPreference.
+          $clBanner = cmd /c "cl 2>&1 1>nul & exit 0"
+          $clBanner | Tee-Object toolchain-versions.txt -Append
+          Get-Content toolchain-versions.txt
+
+      # Run the existing build + all four offline suites, unmodified. build.ps1
+      # throws on any failure; with ErrorActionPreference=Stop that terminates the
+      # step. Output is tee'd so the log survives a failure, and the catch block
+      # appends the terminating error WITHOUT masking it (it re-throws).
+      - name: Build and run offline tests (build.ps1 -Test)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            ./build.ps1 -Test *>&1 | Tee-Object -FilePath build-test.log
+          } catch {
+            ($_ | Out-String) | Tee-Object -FilePath build-test.log -Append
+            throw
+          }
+
+      - name: Verify expected binaries exist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in 'dist/phoenix-srgb.exe','dist/phoenix-srgb.dll') {
+            if (-not (Test-Path -LiteralPath $f)) { throw "expected artifact missing: $f" }
+            Write-Host "present: $f"
+          }
+
+      # Import verification. Fails CLOSED: errors unless dumpbin is found, exits 0,
+      # its output actually contains KERNEL32.dll (guards truncated/empty output),
+      # and lists no other DLL dependency.
+      - name: Verify imports (KERNEL32.dll only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          cmd /c "`"$vcvars`" && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:\$($matches[1])" -Value $matches[2] }
+          }
+          if (-not (Get-Command dumpbin -ErrorAction SilentlyContinue)) { throw "dumpbin not found on PATH" }
+          foreach ($bin in 'dist/phoenix-srgb.exe','dist/phoenix-srgb.dll') {
+            $out = & dumpbin /dependents $bin 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $bin (exit $LASTEXITCODE)" }
+            ($out | Out-String) | Tee-Object -FilePath imports.txt -Append | Out-Null
+            # Dependency lines are: whitespace + single token ending in .dll.
+            $dlls = $out | ForEach-Object { "$_" } |
+                    Where-Object { $_ -match '^\s+\S+\.dll\s*$' } |
+                    ForEach-Object { $_.Trim() }
+            if (-not ($dlls | Where-Object { $_ -ieq 'KERNEL32.dll' })) {
+              throw "$bin : KERNEL32.dll not found in dumpbin output (incomplete output?)"
+            }
+            $others = $dlls | Where-Object { $_ -inotlike 'KERNEL32.dll' }
+            if ($others) { throw "$bin : unexpected imports: $($others -join ', ')" }
+            Write-Host "$bin imports only: $($dlls -join ', ')"
+          }
+
+      - name: Compute SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $h = Get-FileHash dist/phoenix-srgb.exe,dist/phoenix-srgb.dll -Algorithm SHA256
+          $h | ForEach-Object { "{0}  {1}" -f $_.Hash, (Split-Path $_.Path -Leaf) } |
+            Tee-Object -FilePath SHA256SUMS.txt
+          Write-Host "Note: CI binaries are not bit-identical to the runtime-validated release binaries (non-deterministic MSVC build)."
+
+      # Artifacts: ONLY the two binaries and the hash file. Explicit paths; never
+      # the whole workspace. build/ intermediates and the test exe are not uploaded.
+      - name: Upload binaries + hashes
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: phoenix-srgb-binaries
+          path: |
+            dist/phoenix-srgb.exe
+            dist/phoenix-srgb.dll
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      # Logs/results, uploaded even when earlier steps failed, so a failing build
+      # is diagnosable. Separate artifact from the binaries.
+      - name: Upload build logs and results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-logs
+          path: |
+            build-test.log
+            imports.txt
+            toolchain-versions.txt
+          if-no-files-found: ignore
+          retention-days: 30
