@@ -83,6 +83,79 @@ measurement (see the next section). The result applies to Discord build
 `2.0.101652`; other builds are unverified. The preserved screenshots have not
 been independently inspected by any third party.
 
+## Runtime revalidation (remediated binaries) — 2026-12-17
+
+The exception-safety / IAT-bounds / packaging remediation (source commit
+`63267170be77b6df1670d5e8ac518fb1d31d38f3`) was runtime-revalidated on
+**2026-12-17** to confirm it preserves the behavior recorded above. This is a
+**separate** test from the 2026-12-16 run: it exercised **different binaries**,
+freshly built from that commit, against the same Discord build.
+
+Tested build identity:
+
+- Source commit — `63267170be77b6df1670d5e8ac518fb1d31d38f3`
+- Discord Phoenix — build **`2.0.101652`**, `Discord.exe` SHA-256
+  `5936e95f13aa4112b1115afc9c2bd158b7d802681145f73d2f823dd202ce93b0`
+- `phoenix-srgb.exe` — SHA-256 `1a6f835c2cbe3bc423dcdf42aa004d1409047669d5ddb6ebf7856ab1e0296fd5`
+- `phoenix-srgb.dll` — SHA-256 `c0acef8509dccbe1b80cb52e4708068163cd881ddd3464baaf162e0894ff53ea`
+
+These binary hashes differ from the 2026-12-16 build above **by design**: the
+source changed (remediation commit) and MSVC builds are not bit-reproducible, so
+the hashes identify *these* tested binaries and are not expected to reproduce
+across independent builds.
+
+**[D]** Discord was launched only through `phoenix-srgb.exe`. Both runs returned
+launcher **exit code 0**, which confirms DLL loading and successful IAT hook
+installation reported through the shared init-status channel (not the device-hook
+or activation stages, which occur later at device creation and are confirmed
+separately by the log below). Two further, distinct stages were then observed in
+`%LOCALAPPDATA%\phoenix-srgb\phoenix-srgb.log`: the
+`Hooked ID3D11Device CreateTexture3D (slot 6)` entry confirms device-vtable hook
+installation, and the `ACTIVE: substituted identity LUT` entry confirms actual
+identity-LUT activation. Per run:
+
+- **Baseline (`--no-bypass`)** — `Hooked ID3D11Device CreateTexture3D (slot 6)`
+  only; no `enabled` line and no `ACTIVE` line (vtable slot-6 hooked, but no LUT
+  substitution — the correct off state).
+- **Bypass (default on)** — the full sequence
+  `phoenix-srgb enabled; awaiting display-color LUT creation` →
+  `Hooked ID3D11Device CreateTexture3D (slot 6)` →
+  `phoenix-srgb ACTIVE: substituted identity LUT (resource=…, 33x33x33 R16G16B16A16_UNORM)`,
+  with no "did not match the expected display-color descriptor" warning.
+
+This confirms, on the remediated binaries: DLL loading, IAT hook installation,
+D3D11 device-vtable **slot-6** hook installation, and identity-LUT activation for
+the `33×33×33 R16G16B16A16_UNORM` immutable resource. Discord rendered the
+stimulus image normally throughout (interactive, no crash or corruption).
+
+**[D]** The 20-patch screenshot-based A/B comparison was repeated with the **same
+method and reference** as the sections above (21×21 center average per patch,
+reference decoded from the source image, patch grid auto-located per image):
+
+| Condition | Max absolute per-channel deviation from the sRGB reference |
+|---|---|
+| Baseline (`--no-bypass`) | **122** (e.g. green 0,255,0 → 122,250,68; red → 230,58,35) |
+| Bypass (default) | **1** (all 20 patches ≤ 1 LSB/channel) |
+
+Per-region standard deviation was 0 across every patch in both captures,
+confirming valid sampling. This reproduces the result above on the remediated
+build.
+
+**[D]** `Discord.exe`'s SHA-256 was unchanged before and after injection (the
+hook is in-memory only), no Discord or launcher processes were left running, and
+no Windows / ICC / GPU / monitor settings were modified.
+
+Limitations (unchanged in kind from the prior runs):
+
+- This validates the **remediated binaries** (commit `63267170…`) on Discord
+  **`2.0.101652`** only. It does **not** establish compatibility with every
+  Discord build or hardware configuration.
+- It is a **screenshot-based composed-output** measurement. **No** direct
+  framebuffer readback and **no** colorimeter/physical-panel measurement were
+  performed (see the next section for what that does and does not establish).
+- The binary hashes above identify the specific tested binaries; they are **not**
+  necessarily reproducible across independent MSVC builds of the same commit.
+
 ## What this does and does not establish
 
 Three distinct kinds of measurement exist here; only the first was performed:
