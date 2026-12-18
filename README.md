@@ -1,3 +1,8 @@
+<p align="center">
+<img width="500" height="101" alt="phoenix srgb" src="https://github.com/user-attachments/assets/ea1da9cc-6567-493d-98f3-15af8200b353" />
+
+</p>
+
 # Phoenix sRGB
 
 **A standalone Windows utility that makes Discord's "Phoenix" client render sRGB
@@ -37,6 +42,12 @@ Phoenix sRGB lets you opt out of that in-app conversion **without** changing you
 Windows color settings, your monitor's ICC profile, your calibration, or your
 GPU settings. Everything else on your system keeps its color management; only
 Discord's internal conversion is neutralized.
+
+| Original Image | Without Phoenix sRGB ❌ | With Phoenix sRGB ✔️|                  
+| -------------- | -------------------- | ----------------- |
+| <img width="1713" height="1129" alt="patches_srgb" src="https://github.com/user-attachments/assets/0401f843-d9f7-42a3-9cf3-0db71cd021b8" /> | <img width="1713" height="1129" alt="baseline" src="https://github.com/user-attachments/assets/dea83808-1b14-4024-a2e2-ed26ad589f2e" /> | <img width="1708" height="1127" alt="bypass" src="https://github.com/user-attachments/assets/4d16d157-8921-4e45-b228-291810e0bddd" />
+
+
 
 ## How it works (high level)
 
