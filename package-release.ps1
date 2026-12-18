@@ -188,7 +188,14 @@ try {
 
   $zipName    = "phoenix-srgb-$vtag-$Arch.zip"
   if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
-  $OutDirFull = (Resolve-Path -LiteralPath $OutDir).Path
+  # Canonical long form (8.3-safe; see Get-CanonicalPath). Resolve-Path PRESERVES
+  # an 8.3 short spelling (e.g. C:\Users\RUNNER~1\... passed as -OutDir on a
+  # GitHub runner), so paths derived from it -- including the recoverable
+  # '<name>.bak-<n>' path reported on ROLLBACK INCOMPLETE -- would not match the
+  # long-form path Get-ChildItem/Explorer show. Canonicalizing here makes every
+  # derived path (final slots, backups, the reported recoverable path) match the
+  # filesystem regardless of how -OutDir was spelled.
+  $OutDirFull = Get-CanonicalPath $OutDir
   $zipFinal   = Join-Path $OutDirFull $zipName
   $sumsFinal  = Join-Path $OutDirFull 'SHA256SUMS.txt'
 

@@ -342,6 +342,36 @@ try {
   } else {
     Write-Host "  SKIP: volume has no 8.3 short names here; CI runner (which does) exercises this."
   }
+
+  # ---- T16 rollback path reporting under an 8.3-short OutDir ------------------
+  # The ROLLBACK INCOMPLETE message reports the recoverable '<name>.bak-<n>'
+  # path built from $OutDirFull. If that is Resolve-Path (which PRESERVES an 8.3
+  # short spelling) rather than a canonical long path, the reported string will
+  # not match the backup file's Get-ChildItem .FullName (long) -- the exact T13
+  # failure that appeared only on the 8.3 CI runner. This drives the real
+  # restore-failure seam against a genuinely 8.3-short -OutDir (not a mocked
+  # path): it must FAIL on the unfixed packager and PASS once $OutDirFull is
+  # canonicalized. Skips only where the volume has 8.3 disabled (CI covers it).
+  Write-Host "`n[T16] rollback path reporting under 8.3 short OutDir"
+  $longOut = Join-Path $Sandbox 'OutDirWithALongNameForcing8dot3ForReport'
+  New-Item -ItemType Directory -Force -Path $longOut | Out-Null
+  $shortOut = (& cmd /c "for %I in (`"$longOut`") do @echo %~sI").Trim()
+  if (($shortOut -ne $longOut) -and ($shortOut -match '~')) {
+    Write-Host "  (8.3 available) short OutDir = $shortOut"
+    $rc0 = Invoke-Packager ($base + @('-OutDir',$shortOut))
+    Check ($rc0 -eq 0) "[T16] setup clean run into short OutDir"
+    $res = Invoke-PackagerCapture ($base + @('-OutDir',$shortOut,'-Force','-InternalTestFailAt','restore_zip'))
+    $nows = ($res.Out -replace '\s','')
+    Check ($res.Code -eq 8) "[T16] exit code 8 (ROLLBACK INCOMPLETE)"
+    $baks = @(Get-ChildItem -LiteralPath $shortOut -Filter '*.bak-*')
+    Check ($baks.Count -eq 1) "[T16] exactly one recoverable backup remains on disk"
+    if ($baks.Count -eq 1) {
+      $bakNoWs = ($baks[0].FullName -replace '\s','')
+      Check ($nows.Contains($bakNoWs)) "[T16] reported .bak- path matches canonical .FullName under 8.3 OutDir"
+    }
+  } else {
+    Write-Host "  SKIP: volume has no 8.3 short names here; CI runner (which does) exercises this."
+  }
 }
 finally {
   if (Test-Path -LiteralPath $Sandbox) { Remove-Item -LiteralPath $Sandbox -Recurse -Force -ErrorAction SilentlyContinue }
