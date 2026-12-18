@@ -92,6 +92,13 @@ try {
     $lhs = (($z.Rels | Sort-Object) -join '|')
     $rhs = (($expect | Sort-Object) -join '|')
     Check ($lhs -eq $rhs) "zip has exactly the 4 expected entries"
+    # Prefix invariant: every entry lives under the version folder (guards the
+    # newer-module 'contents only, no prefix' layout that broke CI run 50240020091).
+    Check (@($z.Rels | Where-Object { $_ -notlike "$folder/*" }).Count -eq 0) "every entry is version-folder-prefixed"
+    # No stray parent / no extra directory levels: each entry is exactly
+    # <folder>/<file> (one '/'), rejecting a leaked temp wrapper like 'stage/<folder>/...'
+    # or any nested subdirectory.
+    Check (@($z.Rels | Where-Object { $_ -notmatch "^$([regex]::Escape($folder))/[^/]+$" }).Count -eq 0) "no stray parent or extra directory levels"
     Check (-not ($z.Rels | Where-Object { $_ -match '(?i)SHA256SUMS' })) "zip contains no SHA256SUMS entry"
     Check ((Sha256Hex (Join-Path $z.Dir "$folder/phoenix-srgb.exe")) -eq $hExe) "extracted EXE hash matches"
     Check ((Sha256Hex (Join-Path $z.Dir "$folder/phoenix-srgb.dll")) -eq $hDll) "extracted DLL hash matches"

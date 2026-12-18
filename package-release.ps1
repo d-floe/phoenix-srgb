@@ -132,10 +132,51 @@ try {
   # --- 5. Create the ZIP into a TEMP file in OutDir (same volume) ------------
   $tmpZip = Join-Path $OutDirFull "_pkgtmp-$sfx.zip"
   if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force }
-  # -LiteralPath <dir> includes the directory itself -> entries
-  # phoenix-srgb-<ver>/<file>; LiteralPath avoids glob expansion if any path
-  # component contains wildcard metacharacters ([ ] *).
-  Compress-Archive -LiteralPath $stageInner -DestinationPath $tmpZip -Force
+
+  # Compress-Archive's treatment of a DIRECTORY argument differs by
+  # Microsoft.PowerShell.Archive version: 1.0.1.0 (Windows 10) keeps the
+  # directory NAME as an entry prefix, while the newer in-box module on
+  # windows-2022 archives only the directory's CONTENTS. Either way we need the
+  # entries to be phoenix-srgb-<ver>/<file>, so probe THIS host's behavior once
+  # with a throwaway directory, then choose the matching -LiteralPath call.
+  # Both branches use -LiteralPath (never a wildcard), so path metacharacters
+  # ([ ] *) stay safe. The probe is cmdlet-only (no .NET), its temp tree is
+  # GUID-named (collision-resistant) and removed in finally even on failure, and
+  # an inconclusive probe FAILS CLOSED rather than guessing a branch.
+  $probeRoot = Join-Path $env:TEMP ("psrgb-probe-" + (New-Guid).Guid)
+  $keepsDirName = $null
+  try {
+    $probeName = 'probe-dir'
+    $probeDir  = Join-Path $probeRoot $probeName
+    New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $probeDir 'm') -Value '.' -NoNewline
+    $probeZip = Join-Path $probeRoot 'p.zip'
+    Compress-Archive -LiteralPath $probeDir -DestinationPath $probeZip -Force
+    $probeEx = Join-Path $probeRoot 'x'
+    Expand-Archive -LiteralPath $probeZip -DestinationPath $probeEx -Force
+    $withName     = Test-Path -LiteralPath (Join-Path (Join-Path $probeEx $probeName) 'm')
+    $contentsOnly = Test-Path -LiteralPath (Join-Path $probeEx 'm')
+    if     ($withName -and -not $contentsOnly)     { $keepsDirName = $true }
+    elseif ($contentsOnly -and -not $withName)     { $keepsDirName = $false }
+    else                                           { $keepsDirName = $null }  # ambiguous
+  } finally {
+    if (Test-Path -LiteralPath $probeRoot) {
+      Remove-Item -LiteralPath $probeRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+  if ($null -eq $keepsDirName) {
+    Fail 6 ("Could not determine Compress-Archive directory-prefix behavior " +
+            "(probe inconclusive); refusing to produce a possibly-malformed archive.")
+  }
+
+  if ($keepsDirName) {
+    # Old-style module: the named directory itself becomes the prefix.
+    Compress-Archive -LiteralPath $stageInner -DestinationPath $tmpZip -Force
+  } else {
+    # Contents-only module: archive the PARENT, whose only child is the version
+    # folder, so its contents become entries phoenix-srgb-<ver>/<file>.
+    Compress-Archive -LiteralPath $stageRoot -DestinationPath $tmpZip -Force
+  }
 
   # --- 6. Verify the finished ZIP by re-expanding it (fail closed) ----------
   $extractRoot = Join-Path $env:TEMP "psrgb-vfy-$sfx"
