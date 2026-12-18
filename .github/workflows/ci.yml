@@ -87,21 +87,6 @@ jobs:
           Write-Host "Host: PowerShell $($PSVersionTable.PSVersion) ($($ExecutionContext.SessionState.LanguageMode))"
           .\tests\test_package_release.ps1
 
-      # READ-ONLY '00/' layout diagnostic. Independent of the packaging step
-      # (reproduces its Compress-Archive call on fresh fake files), runs even
-      # when packaging failed (if: always()), and NEVER fails the build
-      # (observe-only, wrapper swallows errors and exits 0) -- the authoritative
-      # pass/fail signal stays with the packaging-test step above. Output plus
-      # the produced archives are saved under diag-archive/ and uploaded via the
-      # build-logs artifact (which is if: always()). Temporary investigative aid.
-      - name: Diagnose archive layout ('00/' origin)
-        if: always()
-        shell: powershell
-        run: |
-          try { .\tests\diag_archive_layout.ps1 }
-          catch { Write-Host ("DIAGNOSTIC ERROR (non-fatal): " + ($_ | Out-String)) }
-          exit 0
-
       - name: Verify expected binaries exist
         shell: pwsh
         run: |
@@ -175,8 +160,5 @@ jobs:
             build-test.log
             imports.txt
             toolchain-versions.txt
-            diag-archive/diag.txt
-            diag-archive/inner.zip
-            diag-archive/parent.zip
           if-no-files-found: ignore
           retention-days: 30

@@ -83,6 +83,14 @@ $script:ExitCode = 0
 function Fail([int]$code, [string]$msg) { $script:ExitCode = $code; throw $msg }
 function Get-Sha256Hex([string]$path) { return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
 
+# Canonical full path of an EXISTING filesystem item. Resolves 8.3 short names
+# (e.g. $env:TEMP = C:\Users\RUNNER~1\... on GitHub-hosted runners) to the same
+# long form Get-ChildItem returns in .FullName. Relative paths are then computed
+# as child.FullName minus this canonical base, which is correct no matter how the
+# base was spelled -- NOT a fixed-width compensation for one observed mismatch.
+# Cmdlet-only (CLM-safe).
+function Get-CanonicalPath([string]$path) { return (Get-Item -LiteralPath $path).FullName }
+
 # Expand $zip into a throwaway temp dir and return the forward-slash relative
 # paths of every file it contains. Cmdlet-only (CLM-safe: only [string] instance
 # methods). Removes its extraction dir on success AND failure. The comma operator
@@ -92,9 +100,14 @@ function Get-ZipRelPaths([string]$zip) {
   try {
     if (Test-Path -LiteralPath $ex) { Remove-Item -LiteralPath $ex -Recurse -Force }
     Expand-Archive -LiteralPath $zip -DestinationPath $ex -Force
+    # Canonicalize the extraction root so its string form matches the prefix of
+    # the enumerated children's .FullName (see Get-CanonicalPath). Without this,
+    # an 8.3-short $env:TEMP makes Substring($ex.Length+1) miscount and leak a
+    # path fragment as a bogus leading entry segment.
+    $base = Get-CanonicalPath $ex
     $rels = @()
-    foreach ($f in (Get-ChildItem -LiteralPath $ex -Recurse -File)) {
-      $rels += $f.FullName.Substring($ex.Length + 1).Replace('\','/')
+    foreach ($f in (Get-ChildItem -LiteralPath $base -Recurse -File)) {
+      $rels += $f.FullName.Substring($base.Length + 1).Replace('\','/')
     }
     return ,$rels
   } finally {
@@ -246,6 +259,10 @@ try {
   $extractRoot = Join-Path $env:TEMP "psrgb-vfy-$sfx"
   if (Test-Path -LiteralPath $extractRoot) { Remove-Item -LiteralPath $extractRoot -Recurse -Force }
   Expand-Archive -LiteralPath $tmpZip -DestinationPath $extractRoot -Force
+  # Canonicalize (8.3-safe; see Get-CanonicalPath) so the rel-path Substring
+  # below -- and the inner-file Join-Paths -- use the same long form that
+  # Get-ChildItem returns in .FullName.
+  $extractRoot = Get-CanonicalPath $extractRoot
 
   $found = @()
   foreach ($f in (Get-ChildItem -LiteralPath $extractRoot -Recurse -File)) {

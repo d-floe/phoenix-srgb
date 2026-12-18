@@ -72,6 +72,11 @@ try {
   function Get-ZipRelPaths([string]$zip) {
     $ex = Join-Path $Sandbox ("x-" + (Get-Random))
     Expand-Archive -LiteralPath $zip -DestinationPath $ex -Force
+    # Canonicalize the extraction root (8.3-safe): on a runner whose $env:TEMP is
+    # an 8.3 short path, $Sandbox is short too, and Get-ChildItem returns long-form
+    # .FullName -- so Substring against the short $ex would leak a path fragment.
+    # Matches package-release.ps1's Get-CanonicalPath strategy.
+    $ex = (Get-Item -LiteralPath $ex).FullName
     $rels = @()
     foreach ($f in (Get-ChildItem -LiteralPath $ex -Recurse -File)) { $rels += $f.FullName.Substring($ex.Length+1).Replace('\','/') }
     return @{ Dir = $ex; Rels = $rels }
@@ -301,6 +306,42 @@ try {
   $resEmpty = Invoke-PackagerCapture ($clsArgs + @('-InternalTestClassify'))
   Check ($resEmpty.Out -match 'CLASSIFY:bad:empty') "[bad:empty] decision for empty set"
   Check ($resEmpty.Code -eq 6) "[bad:empty] exit code 6"
+
+  # ---- T15 short-path (8.3 TEMP) regression ----------------------------------
+  # Reproduces the GitHub-runner condition: $env:TEMP is an 8.3 SHORT path
+  # (C:\Users\RUNNER~1\...). The packager stages+extracts under $env:TEMP, then
+  # computes archive entry rel-paths; if the extraction root is not canonicalized,
+  # Get-ChildItem's LONG-form .FullName minus the SHORT root leaks a path fragment
+  # as a bogus leading '<NN>/' segment -> the verifier fail-closes (the CI red).
+  # This drives the REAL filesystem short/long mismatch end-to-end (not a mocked
+  # prefix): it must FAIL on the unfixed packager and PASS once both the extract
+  # root and enumerated paths are canonicalized consistently. Skips only where the
+  # volume has 8.3 disabled (then CI, which has it, provides the coverage).
+  Write-Host "`n[T15] short-path (8.3 TEMP) regression"
+  $longTmp = Join-Path $Sandbox 'TempWithLongNameForcing8dot3'
+  New-Item -ItemType Directory -Force -Path $longTmp | Out-Null
+  $shortTmp = (& cmd /c "for %I in (`"$longTmp`") do @echo %~sI").Trim()
+  if (($shortTmp -ne $longTmp) -and ($shortTmp -match '~')) {
+    Write-Host "  (8.3 available) short TEMP = $shortTmp"
+    $o15 = New-OutDir
+    $origTmp = $env:TEMP; $origTmp2 = $env:TMP
+    try {
+      $env:TEMP = $shortTmp; $env:TMP = $shortTmp
+      $c = Invoke-Packager @('-Version',$ver,'-ExePath',$srcExe,'-DllPath',$srcDll,'-ExeSha256',$hExe,'-DllSha256',$hDll,'-LicensePath',$lic,'-NoticesPath',$notes,'-OutDir',$o15)
+    } finally { $env:TEMP = $origTmp; $env:TMP = $origTmp2 }
+    Check ($c -eq 0) "packager succeeds with 8.3 short TEMP"
+    $zip15 = Join-Path $o15 $zipName
+    Check (Test-Path $zip15) "zip produced under short TEMP"
+    if (Test-Path $zip15) {
+      $z = Get-ZipRelPaths $zip15
+      $expect = @("$folder/phoenix-srgb.exe","$folder/phoenix-srgb.dll","$folder/LICENSE","$folder/THIRD-PARTY-NOTICES.md")
+      Check ((($z.Rels | Sort-Object) -join '|') -eq (($expect | Sort-Object) -join '|')) "entries exactly the 4 expected under 8.3 TEMP"
+      Check (@($z.Rels | Where-Object { $_ -notmatch "^$([regex]::Escape($folder))/[^/]+$" }).Count -eq 0) "no bogus leading path-fragment segment"
+      Check ((Sha256Hex (Join-Path $z.Dir "$folder/phoenix-srgb.exe")) -eq $hExe) "inner EXE hash intact under 8.3 TEMP"
+    }
+  } else {
+    Write-Host "  SKIP: volume has no 8.3 short names here; CI runner (which does) exercises this."
+  }
 }
 finally {
   if (Test-Path -LiteralPath $Sandbox) { Remove-Item -LiteralPath $Sandbox -Recurse -Force -ErrorAction SilentlyContinue }
