@@ -1,6 +1,5 @@
 <p align="center">
-<img width="500" height="101" alt="phoenix srgb" src="https://github.com/user-attachments/assets/ea1da9cc-6567-493d-98f3-15af8200b353" />
-
+<img width="500" height="109" alt="phoenix srgb" src="https://github.com/user-attachments/assets/b8d04ac0-66c5-4869-a8b4-872d2b9e31cc" />
 </p>
 
 # Phoenix sRGB
