@@ -64,7 +64,17 @@ param(
   # INTERNAL, testing-only. Not a normal user option. See .NOTES "TEST SEAM".
   # Honored only when explicitly passed; empty (the default) disables injection.
   [ValidateSet('','backup_zip','backup_sums','promote_zip','promote_sums','restore_zip','restore_sums')]
-  [string] $InternalTestFailAt = ''
+  [string] $InternalTestFailAt = '',
+  # INTERNAL, testing-only. Not a normal user option. When -InternalTestClassify
+  # is passed, the script runs ONLY the archive-layout classifier against the
+  # synthetic ';'-separated relative paths in -InternalTestRels, prints
+  # "CLASSIFY:<decision>", and exits (0 for keep/recompress, 6 for a fail-closed
+  # decision) WITHOUT reading inputs or producing an archive. This lets the three
+  # routing branches be covered deterministically under ConstrainedLanguage on
+  # any Microsoft.PowerShell.Archive version. Honored only when the switch is
+  # passed; empty/absent -InternalTestRels classifies the empty set.
+  [switch] $InternalTestClassify,
+  [AllowEmptyString()] [string] $InternalTestRels = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,6 +82,57 @@ $script:ExitCode = 0
 
 function Fail([int]$code, [string]$msg) { $script:ExitCode = $code; throw $msg }
 function Get-Sha256Hex([string]$path) { return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+
+# Expand $zip into a throwaway temp dir and return the forward-slash relative
+# paths of every file it contains. Cmdlet-only (CLM-safe: only [string] instance
+# methods). Removes its extraction dir on success AND failure. The comma operator
+# keeps a 0/1-element result an array.
+function Get-ZipRelPaths([string]$zip) {
+  $ex = Join-Path $env:TEMP ("psrgb-zipls-" + (Get-Random))
+  try {
+    if (Test-Path -LiteralPath $ex) { Remove-Item -LiteralPath $ex -Recurse -Force }
+    Expand-Archive -LiteralPath $zip -DestinationPath $ex -Force
+    $rels = @()
+    foreach ($f in (Get-ChildItem -LiteralPath $ex -Recurse -File)) {
+      $rels += $f.FullName.Substring($ex.Length + 1).Replace('\','/')
+    }
+    return ,$rels
+  } finally {
+    if (Test-Path -LiteralPath $ex) { Remove-Item -LiteralPath $ex -Recurse -Force -ErrorAction SilentlyContinue }
+  }
+}
+
+# Classify a freshly produced archive's entry list WITHOUT predicting Compress-
+# Archive's directory semantics: decide purely from the real relative paths.
+#   'keep'       every entry is exactly <folderName>/<file> (one level) -> correct
+#   'recompress' every entry is a bare file at the root (no '/')        -> the
+#                newer "contents-only" module stripped the top folder; rebuild
+#                from the parent so the version folder is restored
+#   'bad:empty'  no entries
+#   'bad:nested' all prefixed but something sits deeper than one level
+#   'bad:mixed'  any other combination (some prefixed/some not; stray dirs)
+# Pure string logic only ([string].StartsWith/.Substring/.Contains) -> CLM-safe
+# and independent of which Microsoft.PowerShell.Archive version is installed.
+function Get-ArchiveLayoutDecision([string[]]$rels, [string]$folderName) {
+  $rels = @($rels | Where-Object { $null -ne $_ -and $_ -ne '' })
+  if ($rels.Count -eq 0) { return 'bad:empty' }
+  $pfx = "$folderName/"
+  $allPrefixed = $true; $allFlat = $true; $nested = $false
+  foreach ($r in $rels) {
+    if ($r.StartsWith($pfx)) {
+      $allFlat = $false
+      $rest = $r.Substring($pfx.Length)
+      if ($rest -eq '' -or $rest.Contains('/')) { $nested = $true }
+    } else {
+      $allPrefixed = $false
+      if ($r.Contains('/')) { $allFlat = $false }
+    }
+  }
+  if ($allPrefixed) { if ($nested) { return 'bad:nested' } else { return 'keep' } }
+  if ($allFlat)     { return 'recompress' }
+  return 'bad:mixed'
+}
+
 # TEST SEAM (inert unless -InternalTestFailAt is passed); see .NOTES. Lets the
 # offline suite force a failure at a precise point in the promotion sequence.
 # Reads only the script parameter -- never an environment variable or any other
@@ -89,6 +150,19 @@ try {
   $v = $Version.Trim()
   if ($v -notmatch '^v?\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$') { Fail 2 "Invalid -Version '$Version' (expected e.g. 0.1.0 or v0.1.0)." }
   if ($v.StartsWith('v')) { $vtag = $v } else { $vtag = "v$v" }
+  $folderName = "phoenix-srgb-$vtag"
+
+  # INTERNAL classify seam (see .NOTES / param help): exercise ONLY the archive-
+  # layout classifier against a synthetic entry list, then exit. Honored solely
+  # when -InternalTestClassify is passed; it reads no inputs and writes nothing.
+  if ($InternalTestClassify) {
+    $testRels = @()
+    if ($InternalTestRels -ne '') { $testRels = $InternalTestRels -split ';' }
+    $decision = Get-ArchiveLayoutDecision $testRels $folderName
+    Write-Host "CLASSIFY:$decision"
+    if ($decision -eq 'keep' -or $decision -eq 'recompress') { $script:ExitCode = 0 } else { $script:ExitCode = 6 }
+    exit $script:ExitCode
+  }
 
   if ($ExeSha256 -notmatch '^[0-9a-fA-F]{64}$') { Fail 2 "-ExeSha256 is not a 64-hex SHA-256." }
   if ($DllSha256 -notmatch '^[0-9a-fA-F]{64}$') { Fail 2 "-DllSha256 is not a 64-hex SHA-256." }
@@ -99,7 +173,6 @@ try {
     if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Fail 3 "Required input not found: $p" }
   }
 
-  $folderName = "phoenix-srgb-$vtag"
   $zipName    = "phoenix-srgb-$vtag-$Arch.zip"
   if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
   $OutDirFull = (Resolve-Path -LiteralPath $OutDir).Path
@@ -134,48 +207,39 @@ try {
   if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force }
 
   # Compress-Archive's treatment of a DIRECTORY argument differs by
-  # Microsoft.PowerShell.Archive version: 1.0.1.0 (Windows 10) keeps the
-  # directory NAME as an entry prefix, while the newer in-box module on
-  # windows-2022 archives only the directory's CONTENTS. Either way we need the
-  # entries to be phoenix-srgb-<ver>/<file>, so probe THIS host's behavior once
-  # with a throwaway directory, then choose the matching -LiteralPath call.
-  # Both branches use -LiteralPath (never a wildcard), so path metacharacters
-  # ([ ] *) stay safe. The probe is cmdlet-only (no .NET), its temp tree is
-  # GUID-named (collision-resistant) and removed in finally even on failure, and
-  # an inconclusive probe FAILS CLOSED rather than guessing a branch.
-  $probeRoot = Join-Path $env:TEMP ("psrgb-probe-" + (New-Guid).Guid)
-  $keepsDirName = $null
-  try {
-    $probeName = 'probe-dir'
-    $probeDir  = Join-Path $probeRoot $probeName
-    New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
-    Set-Content -LiteralPath (Join-Path $probeDir 'm') -Value '.' -NoNewline
-    $probeZip = Join-Path $probeRoot 'p.zip'
-    Compress-Archive -LiteralPath $probeDir -DestinationPath $probeZip -Force
-    $probeEx = Join-Path $probeRoot 'x'
-    Expand-Archive -LiteralPath $probeZip -DestinationPath $probeEx -Force
-    $withName     = Test-Path -LiteralPath (Join-Path (Join-Path $probeEx $probeName) 'm')
-    $contentsOnly = Test-Path -LiteralPath (Join-Path $probeEx 'm')
-    if     ($withName -and -not $contentsOnly)     { $keepsDirName = $true }
-    elseif ($contentsOnly -and -not $withName)     { $keepsDirName = $false }
-    else                                           { $keepsDirName = $null }  # ambiguous
-  } finally {
-    if (Test-Path -LiteralPath $probeRoot) {
-      Remove-Item -LiteralPath $probeRoot -Recurse -Force -ErrorAction SilentlyContinue
+  # Microsoft.PowerShell.Archive version: 1.0.1.0 (Windows 10) keeps the version
+  # folder NAME as an entry prefix (phoenix-srgb-<ver>/<file>), while the newer
+  # in-box module on windows-2022 archives only the folder's CONTENTS (bare files
+  # at the archive root). Rather than PREDICT which is in effect (a separate
+  # synthetic probe mispredicted on the runner), compress once and INSPECT THE
+  # ACTUAL ARCHIVE, then self-correct. Keying off the exact bytes we are about to
+  # ship makes a probe-vs-real divergence impossible. Cmdlet-only (CLM-safe),
+  # both calls use -LiteralPath (never a wildcard, so path metacharacters [ ] *
+  # stay safe), and any unexpected/ambiguous layout FAILS CLOSED. Step 6
+  # re-expands and remains the final exact-four-entry gate regardless.
+  Compress-Archive -LiteralPath $stageInner -DestinationPath $tmpZip -Force
+  $relsSeen = Get-ZipRelPaths $tmpZip
+  switch (Get-ArchiveLayoutDecision $relsSeen $folderName) {
+    'keep' {
+      # Old-style module already produced phoenix-srgb-<ver>/<file>. Keep it.
     }
-  }
-  if ($null -eq $keepsDirName) {
-    Fail 6 ("Could not determine Compress-Archive directory-prefix behavior " +
-            "(probe inconclusive); refusing to produce a possibly-malformed archive.")
-  }
-
-  if ($keepsDirName) {
-    # Old-style module: the named directory itself becomes the prefix.
-    Compress-Archive -LiteralPath $stageInner -DestinationPath $tmpZip -Force
-  } else {
-    # Contents-only module: archive the PARENT, whose only child is the version
-    # folder, so its contents become entries phoenix-srgb-<ver>/<file>.
-    Compress-Archive -LiteralPath $stageRoot -DestinationPath $tmpZip -Force
+    'recompress' {
+      # Newer "contents-only" module stripped the top folder. Recreate from the
+      # PARENT, whose only child is the version folder, so its subtree is
+      # preserved as phoenix-srgb-<ver>/<file>. Re-inspect the replacement: do
+      # NOT assume the fallback produced the correct layout.
+      Remove-Item -LiteralPath $tmpZip -Force
+      Compress-Archive -LiteralPath $stageRoot -DestinationPath $tmpZip -Force
+      $relsAfter = Get-ZipRelPaths $tmpZip
+      if ((Get-ArchiveLayoutDecision $relsAfter $folderName) -ne 'keep') {
+        Fail 6 ("Fallback recompression did not yield the expected " +
+                "phoenix-srgb-<ver>/<file> layout (entries: $($relsAfter -join ', ')).")
+      }
+    }
+    default {
+      Fail 6 ("Unexpected archive layout from Compress-Archive; refusing to " +
+              "produce a possibly-malformed archive (entries: $($relsSeen -join ', ')).")
+    }
   }
 
   # --- 6. Verify the finished ZIP by re-expanding it (fail closed) ----------

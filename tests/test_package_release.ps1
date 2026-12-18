@@ -266,6 +266,41 @@ try {
   }
   Test-RestoreFailure 'restore_zip'  'ZIP'            $true
   Test-RestoreFailure 'restore_sums' 'SHA256SUMS.txt' $false
+
+  # ---- T14 archive-layout routing decision (module-independent) --------------
+  # Exercises package-release.ps1's REAL classifier via the -InternalTestClassify
+  # seam, so all three routing branches are covered deterministically under CLM
+  # regardless of which Microsoft.PowerShell.Archive module the host has. The
+  # seam prints "CLASSIFY:<decision>" and exits 0 (keep/recompress) or 6
+  # (fail-closed). NOTE: the newer windows-2022 module's actual parent-
+  # recompression layout cannot be reproduced locally (module 1.0.1.0 only); this
+  # test proves the DECISION logic, while CI on windows-2022 proves the real
+  # 'recompress' branch end-to-end.
+  # The seam exits before reading inputs, so file/hash args are placeholders --
+  # but ALL path params must be supplied: $PSScriptRoot is empty during param-
+  # default binding under -File, so omitting -OutDir/-LicensePath/-NoticesPath
+  # would fault on the Join-Path default before the seam runs.
+  Write-Host "`n[T14] archive-layout routing decision"
+  $clsArgs = @('-Version',$ver,'-ExePath','x','-DllPath','x','-ExeSha256','x','-DllSha256','x','-OutDir','x','-LicensePath','x','-NoticesPath','x')
+  function Test-Classify([string]$rels, [string]$expectDecision, [int]$expectCode) {
+    $res = Invoke-PackagerCapture ($clsArgs + @('-InternalTestClassify','-InternalTestRels',$rels))
+    Check ($res.Out -match ("CLASSIFY:" + [regex]::Escape($expectDecision))) "[$expectDecision] decision for '$rels'"
+    Check ($res.Code -eq $expectCode) "[$expectDecision] exit code $expectCode"
+  }
+  # correctly prefixed -> keep (exit 0)
+  Test-Classify "$folder/LICENSE;$folder/phoenix-srgb.exe;$folder/phoenix-srgb.dll;$folder/THIRD-PARTY-NOTICES.md" 'keep' 0
+  # all flat at root -> recompress from parent (exit 0)
+  Test-Classify "LICENSE;phoenix-srgb.exe;phoenix-srgb.dll;THIRD-PARTY-NOTICES.md" 'recompress' 0
+  # mixed (some prefixed, some flat) -> fail closed (exit 6)
+  Test-Classify "$folder/LICENSE;phoenix-srgb.exe" 'bad:mixed' 6
+  # nested deeper than one level -> fail closed (exit 6)
+  Test-Classify "$folder/sub/LICENSE" 'bad:nested' 6
+  # stray sibling directory -> fail closed (exit 6)
+  Test-Classify "$folder/LICENSE;other/x" 'bad:mixed' 6
+  # empty entry set (omit -InternalTestRels, which defaults to '') -> fail closed
+  $resEmpty = Invoke-PackagerCapture ($clsArgs + @('-InternalTestClassify'))
+  Check ($resEmpty.Out -match 'CLASSIFY:bad:empty') "[bad:empty] decision for empty set"
+  Check ($resEmpty.Code -eq 6) "[bad:empty] exit code 6"
 }
 finally {
   if (Test-Path -LiteralPath $Sandbox) { Remove-Item -LiteralPath $Sandbox -Recurse -Force -ErrorAction SilentlyContinue }
